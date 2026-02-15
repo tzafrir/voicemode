@@ -445,7 +445,10 @@ async def text_to_speech(
                             event_logger.log_event(event_logger.TTS_PLAYBACK_END, tts_event_data)
 
                         logger.info("✓ TTS played successfully")
-                        os.unlink(tmp_file.name)
+                        try:
+                            os.unlink(tmp_file.name)
+                        except OSError:
+                            pass  # Windows may still hold the file lock
                         return True, metrics
                     finally:
                         # Restore stdio if it was changed
