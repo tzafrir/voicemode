@@ -31,9 +31,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-if sys.platform == "win32":
-    import msvcrt
-else:
+if sys.platform != "win32":
     import fcntl
 
 # Import config for lock expiry - deferred to avoid circular import
@@ -98,7 +96,10 @@ class Conch:
     def try_acquire(self, agent_name: Optional[str] = None) -> bool:
         """Atomically try to acquire the conch.
 
-        Uses fcntl.flock() for true atomic locking across processes.
+        On Unix, uses fcntl.flock() for true atomic locking across processes.
+        On Windows, uses file existence + PID checking since msvcrt byte-range
+        locks can leave files undeletable after crashes.
+
         Also handles stale locks: if a lock is older than CONCH_LOCK_EXPIRY
         seconds, it will be forcibly released and re-acquired.
 
@@ -117,15 +118,57 @@ class Conch:
         # First check: is there a stale lock we can forcibly clear?
         self._check_and_clear_stale_lock()
 
+        if sys.platform == "win32":
+            return self._try_acquire_windows(agent)
+        else:
+            return self._try_acquire_unix(agent)
+
+    def _try_acquire_windows(self, agent: str) -> bool:
+        """Windows lock acquisition using file existence + PID checking.
+
+        msvcrt.locking() uses mandatory byte-range locks that can leave files
+        permanently locked after process crashes. Instead, we use the lock file's
+        existence combined with PID liveness checking for coordination.
+        """
+        # If lock file exists and holder is alive, we can't acquire
+        if self.LOCK_FILE.exists():
+            try:
+                data = json.loads(self.LOCK_FILE.read_text())
+                pid = data.get("pid")
+                if pid is not None and pid != os.getpid():
+                    # Check if the holding process is still alive
+                    try:
+                        os.kill(pid, 0)
+                        return False  # Process is alive, lock is held
+                    except OSError:
+                        pass  # Process is dead, lock is stale
+            except (json.JSONDecodeError, OSError):
+                pass  # Can't read file, treat as stale
+
+        # Write our lock info
+        self._acquire_time = datetime.now()
+        data = {
+            "pid": os.getpid(),
+            "agent": agent,
+            "acquired": self._acquire_time.isoformat(),
+            "expires": None
+        }
+
+        try:
+            self.LOCK_FILE.write_text(json.dumps(data, indent=2))
+            self._acquired = True
+            return True
+        except OSError:
+            return False
+
+    def _try_acquire_unix(self, agent: str) -> bool:
+        """Unix lock acquisition using fcntl.flock()."""
         try:
             # Open file for read/write, create if doesn't exist
             self._fd = os.open(str(self.LOCK_FILE), os.O_CREAT | os.O_RDWR, 0o644)
 
             # Try to get exclusive lock (non-blocking)
-            if sys.platform == "win32":
-                msvcrt.locking(self._fd, msvcrt.LK_NBLCK, 1)
-            else:
-                fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
             # Got lock - write our info
             self._acquire_time = datetime.now()
@@ -207,10 +250,7 @@ class Conch:
 
         if self._fd is not None:
             try:
-                if sys.platform == "win32":
-                    msvcrt.locking(self._fd, msvcrt.LK_UNLCK, 1)
-                else:
-                    fcntl.flock(self._fd, fcntl.LOCK_UN)
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
                 os.close(self._fd)
             except OSError:
                 pass
